@@ -1,0 +1,94 @@
+name: SAR V5 Final Safe Small-Chunk Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Scenario tag (off10, off25, off50)"
+        required: true
+        default: "off10"
+        type: choice
+        options:
+          - off10
+          - off25
+          - off50
+      off_min:
+        description: "GNSS outage duration [min]"
+        required: true
+        default: "10.0"
+      on_min:
+        description: "GNSS recovery duration [min]"
+        required: true
+        default: "5.0"
+      search_min:
+        description: "Total search duration [min]"
+        required: true
+        default: "50.0"
+      seeds_json:
+        description: "JSON array of seed integers (1 seed per job)"
+        required: true
+        default: "[13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      seeds: ${{ inputs.seeds_json }}
+    steps:
+      - name: Echo matrix
+        run: echo "Scenario=${{ inputs.scenario }} Seeds=${{ inputs.seeds_json }}"
+
+  run_seed:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        seed: ${{ fromJson(needs.prepare.outputs.seeds) }}
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy scipy pandas numba matplotlib
+
+      - name: Run V5 Final verification (seed 13 only)
+        if: matrix.seed == 13
+        run: python SAR_Thesis_Project_v3_v4/06_clean_ablation_v5/code/test_v5_verification.py
+
+      - name: Run single seed (${{ inputs.scenario }}, seed ${{ matrix.seed }})
+        run: |
+          mkdir -p out_v5_final
+          python SAR_Thesis_Project_v3_v4/06_clean_ablation_v5/code/sar_nav_fast_runner_v5.py \
+            --seed-start ${{ matrix.seed }} \
+            --seeds 1 \
+            --search-min ${{ inputs.search_min }} \
+            --off-min ${{ inputs.off_min }} \
+            --on-min ${{ inputs.on_min }} \
+            --dx 40.0 \
+            --current-mode sar_v6 \
+            --filter-type eskf \
+            --lab-dir SAR_Thesis_Project_v3_v4/01_original_and_previous_work/kalman_lab \
+            --sar-dir SAR_Thesis_Project_v3_v4/01_original_and_previous_work/sar_search \
+            --v3-dir SAR_Thesis_Project_v3_v4/03_update_v3_cov_aware/code \
+            --fast-dir SAR_Thesis_Project_v3_v4/05_fast_runner_v3_v4/code \
+            --workers 4 \
+            --max-wall-min 130.0 \
+            --out-csv out_v5_final/v5_final_eskf_${{ inputs.scenario }}_s${{ matrix.seed }}.csv \
+            --out-json out_v5_final/v5_final_eskf_${{ inputs.scenario }}_s${{ matrix.seed }}.json \
+            --resume
+
+      - name: Upload seed artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v5-final-${{ inputs.scenario }}-s${{ matrix.seed }}
+          path: out_v5_final/
+          retention-days: 30
