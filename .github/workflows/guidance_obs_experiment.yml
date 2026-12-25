@@ -1,0 +1,126 @@
+name: Guidance-Layer Active Observability Experiment (360 Episodes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      search_min:
+        description: "Search horizon [min]"
+        required: true
+        default: "50.0"
+      w_max:
+        description: "Guidance lateral weight cap"
+        required: true
+        default: "0.45"
+      seeds_per_shard:
+        description: "Seeds per shard"
+        required: true
+        default: "5"
+
+jobs:
+  run_shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        scenario: [off10, off25, off50]
+        seed_start: [1, 6, 11, 16, 21, 26]
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy scipy pandas numba matplotlib
+
+      - name: Run experiment verification (off50 seed_start 1 only)
+        if: matrix.scenario == 'off50' && matrix.seed_start == 1
+        run: python3 -u Experiment/code/test_experiment_verification.py
+
+      - name: Run shard (${{ matrix.scenario }}, s${{ matrix.seed_start }} n=${{ inputs.seeds_per_shard }})
+        run: |
+          mkdir -p exp_out
+          python3 -u Experiment/code/run_experiment.py \
+            --seed-start ${{ matrix.seed_start }} \
+            --seeds ${{ inputs.seeds_per_shard }} \
+            --scenarios ${{ matrix.scenario }} \
+            --modes mv_v3,mv_v3_guide,cmv_v3,cmv_v3_guide \
+            --search-min ${{ inputs.search_min }} \
+            --w-max ${{ inputs.w_max }} \
+            --workers 4 \
+            --resume \
+            --results-dir exp_out
+
+      - name: Upload shard artifact (CSV + traces)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guidance-obs-${{ matrix.scenario }}-s${{ matrix.seed_start }}-n${{ inputs.seeds_per_shard }}
+          path: exp_out/
+          retention-days: 30
+
+  merge_and_analyze:
+    needs: run_shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy scipy pandas
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: guidance-obs-*
+          path: shard_downloads/
+
+      - name: Merge CSVs and 1 Hz traces into Experiment/results
+        run: |
+          python3 - <<'PY'
+          import os, glob, shutil, json
+          import pandas as pd
+          os.makedirs("Experiment/results/traces", exist_ok=True)
+          csvs = sorted(glob.glob("shard_downloads/**/experiment_summary.csv", recursive=True))
+          print(f"Found {len(csvs)} shard CSV files")
+          dfs = [pd.read_csv(f) for f in csvs]
+          if dfs:
+              df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["scenario", "seed", "mode"])
+              df = df.sort_values(["scenario", "seed", "mode"]).reset_index(drop=True)
+              df.to_csv("Experiment/results/experiment_summary.csv", index=False)
+              with open("Experiment/results/experiment_summary.json", "w", encoding="utf-8") as f:
+                  json.dump({"rows": df.to_dict(orient="records")}, f, indent=2)
+              print(f"Merged rows: {len(df)}")
+          traces = sorted(glob.glob("shard_downloads/**/traces/*.npz", recursive=True))
+          for t in traces:
+              shutil.copy2(t, os.path.join("Experiment/results/traces", os.path.basename(t)))
+          print(f"Merged traces: {len(traces)}")
+          PY
+
+      - name: Run final analysis
+        run: |
+          python3 -u Experiment/analyze_experiment.py \
+            --results-dir Experiment/results \
+            --analysis-dir Experiment/analysis
+
+      - name: Upload merged results & analysis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guidance-obs-MERGED-ALL-360
+          path: |
+            Experiment/results/
+            Experiment/analysis/
+          retention-days: 30
