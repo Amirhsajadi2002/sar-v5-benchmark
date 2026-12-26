@@ -1,0 +1,124 @@
+name: Proposal #4 Active-Beacon USV Experiment (360 Episodes)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        scenario: [off10, off25, off50]
+        block:
+          - { start: 1, end: 5 }
+          - { start: 6, end: 10 }
+          - { start: 11, end: 15 }
+          - { start: 16, end: 20 }
+          - { start: 21, end: 25 }
+          - { start: 26, end: 30 }
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy scipy pandas numba matplotlib
+
+      - name: Run shard (${{ matrix.scenario }}, s${{ matrix.block.start }}..${{ matrix.block.end }})
+        run: |
+          mkdir -p shard_out
+          python -u Experiment_USV_Beacon/code/run_experiment.py \
+            --modes mv_v3,mv_v3_usvbeacon,cmv_v3,cmv_v3_usvbeacon \
+            --scenarios ${{ matrix.scenario }} \
+            --seed-start ${{ matrix.block.start }} \
+            --seed-end ${{ matrix.block.end }} \
+            --search-min 50.0 \
+            --workers 4 \
+            --out-dir shard_out \
+            --resume
+
+      - name: Upload shard artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usv-beacon-${{ matrix.scenario }}-s${{ matrix.block.start }}-to-s${{ matrix.block.end }}
+          path: shard_out/
+          retention-days: 30
+
+  merge-and-analyze:
+    needs: run-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy scipy pandas
+
+      - name: Download all 18 shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: usv-beacon-*
+          path: shard_downloads/
+
+      - name: Merge CSVs and 1 Hz traces into Experiment_USV_Beacon/results
+        run: |
+          python - <<'PY'
+          import os, glob, shutil, json
+          import pandas as pd
+          res_dir = "Experiment_USV_Beacon/results"
+          tr_dir = os.path.join(res_dir, "traces")
+          os.makedirs(tr_dir, exist_ok=True)
+          csvs = sorted(glob.glob("shard_downloads/**/experiment_summary.csv", recursive=True))
+          print(f"Found {len(csvs)} shard CSV files")
+          dfs = [pd.read_csv(f) for f in csvs]
+          if not dfs:
+              raise SystemExit("No shard CSV files found!")
+          df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["scenario", "seed", "mode"])
+          df = df.sort_values(["scenario", "seed", "mode"]).reset_index(drop=True)
+          df.to_csv(os.path.join(res_dir, "experiment_summary.csv"), index=False)
+          with open(os.path.join(res_dir, "experiment_summary.json"), "w", encoding="utf-8") as f:
+              json.dump({"rows": df.to_dict(orient="records")}, f, indent=2)
+          traces = sorted(glob.glob("shard_downloads/**/traces/*.npz", recursive=True))
+          for t in traces:
+              shutil.copy2(t, os.path.join(tr_dir, os.path.basename(t)))
+          print(f"Merged rows: {len(df)} (expected 360) | Merged traces: {len(traces)} (expected 360)")
+          if len(df) != 360:
+              raise SystemExit(f"ERROR: Expected exactly 360 rows, got {len(df)}")
+          PY
+
+      - name: Run final analysis
+        run: |
+          python -u Experiment_USV_Beacon/analyze_experiment.py \
+            --results-dir Experiment_USV_Beacon/results \
+            --analysis-dir Experiment_USV_Beacon/analysis
+
+      - name: Upload merged results and analysis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usv-beacon-MERGED-ALL-360
+          path: |
+            Experiment_USV_Beacon/results/experiment_summary.csv
+            Experiment_USV_Beacon/results/traces/*.npz
+            Experiment_USV_Beacon/analysis/summary_report.md
+            Experiment_USV_Beacon/analysis/tables/*.csv
+          retention-days: 30
